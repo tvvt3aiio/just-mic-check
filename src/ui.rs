@@ -255,7 +255,7 @@ impl Ui {
         let btn_replay = button(&wnd, "もう一度再生");
         let btn_details = button(&wnd, "詳細設定");
         let lbl_buffer = row_label(&wnd, "バッファ");
-        let trk_buffer = trackbar(&wnd, (crate::min_target_ms(), 100));
+        let trk_buffer = trackbar(&wnd, (crate::MIN_TARGET_MS, crate::MAX_TARGET_MS));
         let val_buffer = label(&wnd, "", co::SS::RIGHT | co::SS::CENTERIMAGE);
         let chk_autostart = gui::CheckBox::new(
             &wnd,

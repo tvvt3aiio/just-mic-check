@@ -49,6 +49,8 @@ const DEFAULT_VOLUME_PCT: f32 = 80.0;
 const MAX_VOLUME_PCT: f32 = 200.0;
 const VOLUME_STEP: u32 = 5;
 const DEFAULT_TARGET_MS: u32 = 20;
+const MIN_TARGET_MS: u32 = 10;
+const MAX_TARGET_MS: u32 = 100;
 
 struct Settings {
     input: Option<String>,
@@ -104,7 +106,7 @@ impl Settings {
                     let whole = value.trim().split('.').next().unwrap_or_default();
                     s.volume_pct = whole.parse::<u32>().map_or(s.volume_pct, |v| (v as f32).min(MAX_VOLUME_PCT));
                 }
-                "target_ms" => s.target_ms = value.trim().parse().unwrap_or(s.target_ms),
+                "target_ms" => s.target_ms = value.trim().parse().unwrap_or(s.target_ms).clamp(MIN_TARGET_MS, MAX_TARGET_MS),
                 "tray_notice_seen" => s.tray_notice_seen = value.trim() == "true",
                 "window_pos" => s.window_pos = parse_pos(value),
                 _ => continue,
@@ -361,7 +363,7 @@ impl App {
             volume_pct: saved.as_ref().map_or(DEFAULT_VOLUME_PCT, |s| {
                 (s.volume_pct / VOLUME_STEP as f32).round() * VOLUME_STEP as f32
             }),
-            target_ms: saved.as_ref().map_or(DEFAULT_TARGET_MS, |s| s.target_ms.max(audio::MIN_TARGET_MS)),
+            target_ms: saved.as_ref().map_or(DEFAULT_TARGET_MS, |s| s.target_ms),
             tray_notice_seen: saved.as_ref().is_some_and(|s| s.tray_notice_seen),
             window_pos: saved.as_ref().and_then(|s| s.window_pos),
             devices,
@@ -811,15 +813,12 @@ impl App {
     }
 
     pub fn set_target_ms(&mut self, ms: u32) {
+        let ms = ms.clamp(MIN_TARGET_MS, MAX_TARGET_MS);
         self.target_ms = ms;
         if let Some(m) = &self.monitor {
             m.shared.set_target_ms(ms);
         }
     }
-}
-
-pub fn min_target_ms() -> u32 {
-    audio::MIN_TARGET_MS
 }
 
 pub fn set_window_handle(hwnd: &w::HWND) {
@@ -924,6 +923,8 @@ mod tests {
     fn broken_values_keep_the_defaults() {
         let s = Settings::parse("channel=x\nvolume_pct=NaN\ntarget_ms=-1\nwindow_pos=1\nunknown=1\nnot a setting\n").unwrap();
         assert_eq!((s.channel, s.volume_pct, s.target_ms, s.window_pos), (0, DEFAULT_VOLUME_PCT, DEFAULT_TARGET_MS, None));
+        assert_eq!(Settings::parse("target_ms=0").unwrap().target_ms, 10);
+        assert_eq!(Settings::parse("target_ms=1000").unwrap().target_ms, 100);
     }
 
     #[test]

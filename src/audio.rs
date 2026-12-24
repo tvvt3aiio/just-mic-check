@@ -290,8 +290,6 @@ pub fn input_channels(device: &cpal::Device) -> Option<u32> {
     device.default_input_config().ok().map(|c| c.channels() as u32)
 }
 
-pub const MIN_TARGET_MS: u32 = 10;
-
 pub struct Monitor {
     _input: cpal::Stream,
     _output: cpal::Stream,
