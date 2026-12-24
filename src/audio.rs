@@ -19,7 +19,9 @@ pub struct Shared {
     target_ms: AtomicU32,
     channel: AtomicU32,
     peak: AtomicU32,
+    #[cfg(test)]
     fill_frames: AtomicU32,
+    #[cfg(test)]
     underruns: AtomicU32,
     in_callbacks: AtomicU32,
     out_callbacks: AtomicU32,
@@ -46,7 +48,9 @@ impl Shared {
             target_ms: AtomicU32::new(target_ms),
             channel: AtomicU32::new(channel),
             peak: AtomicU32::new(0f32.to_bits()),
+            #[cfg(test)]
             fill_frames: AtomicU32::new(0),
+            #[cfg(test)]
             underruns: AtomicU32::new(0),
             in_callbacks: AtomicU32::new(0),
             out_callbacks: AtomicU32::new(0),
@@ -401,14 +405,11 @@ pub enum TestPhase {
 }
 
 pub struct LoopTest {
-    input: Option<cpal::Stream>,
-    output: Option<cpal::Stream>,
-    cons: HeapCons<f32>,
-    capacity: usize,
+    input: Option<(cpal::Stream, HeapCons<f32>)>,
+    output: Option<(cpal::Stream, usize)>,
     in_rate: u32,
     out_device: cpal::Device,
     raw: Vec<f32>,
-    take: Arc<Vec<f32>>,
     pub shared: Arc<Shared>,
     pub peak: f32,
 }
@@ -433,14 +434,11 @@ impl LoopTest {
         stream.play().map_err(|e| explain(StreamKind::Input, &e))?;
 
         Ok(Self {
-            input: Some(stream),
+            input: Some((stream, cons)),
             output: None,
-            cons,
-            capacity,
             in_rate,
             out_device: output.clone(),
             raw: Vec::new(),
-            take: Arc::new(Vec::new()),
             shared,
             peak: 0.0,
         })
@@ -451,23 +449,28 @@ impl LoopTest {
             self.abort();
             return Err(e);
         }
-        if self.input.is_some() {
-            let fill = self.cons.occupied_len();
-            if fill < self.capacity {
-                return Ok(TestPhase::Recording(fill as f32 / self.capacity as f32));
+        if let Some((_, cons)) = &self.input {
+            let fill = cons.occupied_len();
+            let capacity = cons.capacity().get();
+            if fill < capacity {
+                return Ok(TestPhase::Recording(fill as f32 / capacity as f32));
             }
-            self.input = None;
-            self.raw = self.cons.pop_iter().collect();
+        }
+        if let Some((stream, mut cons)) = self.input.take() {
+            // 入力を停止してから読み出し、再生前に録音バッファを解放する。
+            drop(stream);
+            self.raw = cons.pop_iter().collect();
+            drop(cons);
             self.peak = self.raw.iter().fold(0f32, |m, s| m.max(s.abs()));
             self.play()?;
             return Ok(TestPhase::Playing(0.0));
         }
-        if self.output.is_some() {
+        if let Some((_, len)) = &self.output {
             let pos = self.shared.position.load(Ordering::Relaxed) as usize;
-            if pos < self.take.len() {
-                return Ok(TestPhase::Playing(pos as f32 / self.take.len() as f32));
+            if pos < *len {
+                return Ok(TestPhase::Playing(pos as f32 / *len as f32));
             }
-            self.stop_playing();
+            self.output = None;
         }
         Ok(TestPhase::Done)
     }
@@ -478,24 +481,20 @@ impl LoopTest {
     }
 
     fn play(&mut self) -> Result<(), String> {
-        self.stop_playing();
-        let cfg = self.out_device.default_output_config().map_err(|e| explain(StreamKind::Output, &e))?;
-        self.take = Arc::new(playback_take(&self.raw, self.in_rate, cfg.sample_rate()));
-        self.shared.position.store(0, Ordering::Relaxed);
-        let stream = build_playback(&self.out_device, &cfg, self.take.clone(), self.shared.clone())?;
-        stream.play().map_err(|e| explain(StreamKind::Output, &e))?;
-        self.output = Some(stream);
-        Ok(())
-    }
-
-    fn stop_playing(&mut self) {
         self.output = None;
-        self.take = Arc::new(Vec::new());
+        let cfg = self.out_device.default_output_config().map_err(|e| explain(StreamKind::Output, &e))?;
+        let take = playback_take(&self.raw, self.in_rate, cfg.sample_rate());
+        let len = take.len();
+        self.shared.position.store(0, Ordering::Relaxed);
+        let stream = build_playback(&self.out_device, &cfg, take, self.shared.clone())?;
+        stream.play().map_err(|e| explain(StreamKind::Output, &e))?;
+        self.output = Some((stream, len));
+        Ok(())
     }
 
     pub fn abort(&mut self) {
         self.input = None;
-        self.stop_playing();
+        self.output = None;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -577,10 +576,12 @@ fn explain(kind: StreamKind, e: &cpal::Error) -> String {
     }
 }
 
+#[cfg(test)]
 const XRUN_SETTLE: Duration = Duration::from_secs(1);
 
 fn on_stream_error(shared: &Shared, kind: StreamKind, e: cpal::Error) {
     if e.kind() == ErrorKind::Xrun {
+        #[cfg(test)]
         if shared.started.elapsed() >= XRUN_SETTLE {
             shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -700,7 +701,7 @@ fn build_output(
 fn build_playback(
     device: &cpal::Device,
     cfg: &cpal::SupportedStreamConfig,
-    take: Arc<Vec<f32>>,
+    take: Vec<f32>,
     shared: Arc<Shared>,
 ) -> Result<cpal::Stream, String> {
     by_format!(StreamKind::Output, cfg, playback_stream, device, cfg, take, shared)
@@ -709,7 +710,7 @@ fn build_playback(
 fn playback_stream<T>(
     device: &cpal::Device,
     cfg: &cpal::SupportedStreamConfig,
-    take: Arc<Vec<f32>>,
+    take: Vec<f32>,
     shared: Arc<Shared>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -730,10 +731,7 @@ where
                 volume = smooth_volume(volume, target, coef);
                 let v = take.get(pos).map_or(0.0, |s| limiter.process(s * volume).clamp(-1.0, 1.0));
                 pos += 1;
-                let out = T::from_sample(v);
-                for s in frame.iter_mut() {
-                    *s = out;
-                }
+                frame.fill(T::from_sample(v));
             }
             shared.position.store(pos.min(take.len()) as u32, Ordering::Relaxed);
         },
@@ -931,6 +929,7 @@ impl Player {
         let wanted = self.shared.target_ms.load(Ordering::Relaxed) as usize * self.in_rate as usize / 1000;
         let target = wanted.max(self.shared.period_floor_frames()).max(1);
         let fill = self.cons.occupied_len();
+        #[cfg(test)]
         self.shared.fill_frames.store(fill as u32, Ordering::Relaxed);
 
         if target != self.target {
@@ -975,6 +974,7 @@ impl Player {
                     None => {
                         self.primed = false;
                         self.pending = None;
+                        #[cfg(test)]
                         self.shared.underruns.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
@@ -1029,10 +1029,7 @@ where
 
             p.begin_block(data.len() / channels);
             for frame in data.chunks_mut(channels) {
-                let out = T::from_sample(p.next_sample());
-                for s in frame.iter_mut() {
-                    *s = out;
-                }
+                frame.fill(T::from_sample(p.next_sample()));
             }
             p.end_block();
         },
