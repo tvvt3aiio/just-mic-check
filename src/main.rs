@@ -47,6 +47,7 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 const DEFAULT_VOLUME_PCT: f32 = 80.0;
 const MAX_VOLUME_PCT: f32 = 200.0;
+const VOLUME_STEP: u32 = 5;
 const DEFAULT_TARGET_MS: u32 = 20;
 
 struct Settings {
@@ -357,7 +358,9 @@ impl App {
             output,
             channel: saved.as_ref().map_or(0, |s| s.channel),
             in_channels: 2,
-            volume_pct: saved.as_ref().map_or(DEFAULT_VOLUME_PCT, |s| s.volume_pct),
+            volume_pct: saved.as_ref().map_or(DEFAULT_VOLUME_PCT, |s| {
+                (s.volume_pct / VOLUME_STEP as f32).round() * VOLUME_STEP as f32
+            }),
             target_ms: saved.as_ref().map_or(DEFAULT_TARGET_MS, |s| s.target_ms.max(audio::MIN_TARGET_MS)),
             tray_notice_seen: saved.as_ref().is_some_and(|s| s.tray_notice_seen),
             window_pos: saved.as_ref().and_then(|s| s.window_pos),

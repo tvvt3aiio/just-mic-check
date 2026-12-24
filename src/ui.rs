@@ -4,7 +4,7 @@ use std::rc::Rc;
 use winsafe::{self as w, co, gui, guard::DeleteObjectGuard, guard::DestroyIconGuard, msg, prelude::*, POINT, RECT, SIZE};
 
 use crate::widgets::{self, scale, ButtonState, Fonts, Lamp, MeterArt, Tone};
-use crate::{icon, tray, App, DeviceItems, Pick, View};
+use crate::{icon, tray, App, DeviceItems, Pick, View, VOLUME_STEP};
 
 const TIMER_SAVE: usize = 3;
 const SAVE_DELAY_MS: u32 = 1500;
@@ -242,7 +242,7 @@ impl Ui {
         let lbl_output = row_label(&wnd, "聞く先");
         let cmb_output = combo(&wnd);
         let lbl_volume = row_label(&wnd, "音量");
-        let trk_volume = trackbar(&wnd, (0, 200));
+        let trk_volume = trackbar(&wnd, (0, crate::MAX_VOLUME_PCT as u32 / VOLUME_STEP));
         let val_volume = label(&wnd, "", co::SS::RIGHT | co::SS::CENTERIMAGE);
         let lbl_test = row_label(&wnd, "録音テスト");
         let btn_test = button(&wnd, "録音して再生");
@@ -540,6 +540,25 @@ impl Ui {
             Ok(())
         });
 
+        let volume = self.trk_volume.clone();
+        self.trk_volume.on_subclass().wm_l_button_down(move |mut p| {
+            let hwnd = volume.hwnd();
+            let mut thumb = RECT::default();
+            unsafe {
+                hwnd.SendMessage(msg::TbmGetThumbRect { rect: &mut thumb });
+                if w::PtInRect(thumb, p.coords) {
+                    hwnd.DefSubclassProc(p);
+                } else {
+                    // バーのクリックを、つまみの中央からクリック位置までのドラッグとして扱う。
+                    let move_to = msg::WmMouseMove { vkey_code: p.vkey_code, coords: p.coords };
+                    p.coords = POINT::with((thumb.left + thumb.right) / 2, (thumb.top + thumb.bottom) / 2);
+                    hwnd.DefSubclassProc(p);
+                    hwnd.SendMessage(move_to);
+                }
+            }
+            Ok(())
+        });
+
         for btn in self.buttons() {
             let (me, target) = (self.clone(), btn.clone());
             btn.on_subclass().wm(unsafe { co::WM::from_raw(WM_MOUSEMOVE) }, move |p| {
@@ -811,7 +830,7 @@ impl Ui {
                     app.set_channel(ch);
                 }
             }
-            Action::Volume => app.set_volume(self.trk_volume.pos()),
+            Action::Volume => app.set_volume(self.trk_volume.pos() * VOLUME_STEP),
             Action::Buffer => app.set_target_ms(self.trk_buffer.pos()),
         }
         drop(app);
@@ -935,8 +954,9 @@ impl Ui {
         }
 
         if changed(&|p| p.volume != view.volume) {
-            if self.trk_volume.pos() != view.volume {
-                self.trk_volume.set_pos(view.volume);
+            let pos = view.volume / VOLUME_STEP;
+            if self.trk_volume.pos() != pos {
+                self.trk_volume.set_pos(pos);
             }
             set_text(self.val_volume.hwnd(), &format!("{} %", view.volume));
         }
