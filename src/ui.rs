@@ -96,7 +96,6 @@ struct State {
     layout: RefCell<Option<LayoutKey>>,
     inputs: RefCell<Option<DeviceItems>>,
     outputs: RefCell<Option<DeviceItems>>,
-    channels: Cell<Option<u32>>,
     saved: RefCell<String>,
 }
 
@@ -242,7 +241,7 @@ impl Ui {
         let lbl_output = row_label(&wnd, "聞く先");
         let cmb_output = combo(&wnd);
         let lbl_volume = row_label(&wnd, "音量");
-        let trk_volume = trackbar(&wnd, (0, crate::MAX_VOLUME_PCT as u32 / VOLUME_STEP));
+        let trk_volume = trackbar(&wnd, (0, crate::MAX_VOLUME_PCT / VOLUME_STEP));
         let val_volume = label(&wnd, "", co::SS::RIGHT | co::SS::CENTERIMAGE);
         let lbl_test = row_label(&wnd, "録音テスト");
         let btn_test = button(&wnd, "録音して再生");
@@ -285,7 +284,6 @@ impl Ui {
             layout: RefCell::new(None),
             inputs: RefCell::new(None),
             outputs: RefCell::new(None),
-            channels: Cell::new(None),
             saved: RefCell::new(String::new()),
         });
 
@@ -777,21 +775,7 @@ impl Ui {
                 return;
             }
             Action::ToggleAutostart => app.toggle_autostart(),
-            Action::Quit => {
-                app.shutdown();
-                drop(app);
-                self.remember_position();
-                self.quit();
-                return;
-            }
-            Action::Close => {
-                if !tray::was_shown() {
-                    app.shutdown();
-                    drop(app);
-                    self.remember_position();
-                    self.quit();
-                    return;
-                }
+            Action::Close if tray::was_shown() => {
                 let first = app.on_window_closed();
                 drop(app);
                 self.remember_position();
@@ -801,6 +785,13 @@ impl Ui {
                 }
                 self.sync();
                 self.save_now();
+                return;
+            }
+            Action::Quit | Action::Close => {
+                app.shutdown();
+                drop(app);
+                self.remember_position();
+                self.quit();
                 return;
             }
             Action::Resumed => app.on_resumed(),
@@ -918,12 +909,11 @@ impl Ui {
     }
 
     fn apply(&self, view: View) {
-        let prev = self.st.view.borrow().clone();
-        if prev.as_ref() == Some(&view) {
+        if self.st.view.borrow().as_ref() == Some(&view) {
             self.apply_layout(&view);
             return;
         }
-        *self.st.view.borrow_mut() = Some(view.clone());
+        let prev = self.st.view.replace(Some(view.clone()));
         let changed = |pick: &dyn Fn(&View) -> bool| prev.as_ref().is_none_or(pick);
 
         if changed(&|p| p.status != view.status) {
@@ -969,8 +959,7 @@ impl Ui {
         if changed(&|p| p.autostart != view.autostart) {
             self.chk_autostart.set_check(view.autostart);
         }
-        if self.st.channels.get() != Some(view.channels) {
-            self.st.channels.set(Some(view.channels));
+        if changed(&|p| p.channels != view.channels) {
             let labels: Vec<String> = (0..=view.channels).map(crate::channel_label).collect();
             set_items(&self.cmb_channel, &labels);
             self.cmb_channel.items().select(Some(view.channel));
@@ -990,8 +979,9 @@ impl Ui {
                 self.bar_progress.set_position(*position);
             }
         }
-        if changed(&|p| p.take != view.take) {
-            set_text(self.lbl_take.hwnd(), view.take.as_deref().unwrap_or(""));
+        if changed(&|p| p.take_peak != view.take_peak) {
+            let label = view.take_peak.map(|peak| format!("録音の最大レベル {:.0} dB", crate::amp_to_db(peak)));
+            set_text(self.lbl_take.hwnd(), label.as_deref().unwrap_or(""));
         }
 
         self.apply_layout(&view);
@@ -1013,7 +1003,7 @@ impl Ui {
             message: view.message.clone(),
             resume: view.resume,
             progress: view.progress.is_some(),
-            take: view.take.is_some(),
+            take: view.take_peak.is_some(),
             details: self.st.details.get(),
             dpi: self.st.dpi.get(),
         };

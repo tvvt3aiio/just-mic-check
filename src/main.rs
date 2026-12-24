@@ -45,12 +45,16 @@ const TICK_MONITOR_MS: u32 = 500;
 const TICK_TEST_MS: u32 = 100;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-const DEFAULT_VOLUME_PCT: f32 = 80.0;
-const MAX_VOLUME_PCT: f32 = 200.0;
+const DEFAULT_VOLUME_PCT: u32 = 80;
+const MAX_VOLUME_PCT: u32 = 200;
 const VOLUME_STEP: u32 = 5;
 const DEFAULT_TARGET_MS: u32 = 20;
 const MIN_TARGET_MS: u32 = 10;
 const MAX_TARGET_MS: u32 = 100;
+
+fn stepped_volume(pct: u32) -> u32 {
+    (pct.min(MAX_VOLUME_PCT) + VOLUME_STEP / 2) / VOLUME_STEP * VOLUME_STEP
+}
 
 struct Settings {
     input: Option<String>,
@@ -58,7 +62,7 @@ struct Settings {
     input_id: Option<String>,
     output_id: Option<String>,
     channel: u32,
-    volume_pct: f32,
+    volume_pct: u32,
     target_ms: u32,
     tray_notice_seen: bool,
     window_pos: Option<(i32, i32)>,
@@ -72,7 +76,7 @@ impl Settings {
                 text += &format!("{key}={}\n", escape(value));
             }
         }
-        text += &format!("channel={}\nvolume_pct={}\ntarget_ms={}\ntray_notice_seen={}\n", self.channel, self.volume_pct.round() as u32, self.target_ms, self.tray_notice_seen);
+        text += &format!("channel={}\nvolume_pct={}\ntarget_ms={}\ntray_notice_seen={}\n", self.channel, self.volume_pct, self.target_ms, self.tray_notice_seen);
         if let Some((x, y)) = self.window_pos {
             text += &format!("window_pos={x},{y}\n");
         }
@@ -104,7 +108,7 @@ impl Settings {
                 "volume_pct" => {
                     // 手で書かれた小数は切り捨てて読む
                     let whole = value.trim().split('.').next().unwrap_or_default();
-                    s.volume_pct = whole.parse::<u32>().map_or(s.volume_pct, |v| (v as f32).min(MAX_VOLUME_PCT));
+                    s.volume_pct = whole.parse().unwrap_or(s.volume_pct).min(MAX_VOLUME_PCT);
                 }
                 "target_ms" => s.target_ms = value.trim().parse().unwrap_or(s.target_ms).clamp(MIN_TARGET_MS, MAX_TARGET_MS),
                 "tray_notice_seen" => s.tray_notice_seen = value.trim() == "true",
@@ -292,7 +296,7 @@ pub struct View {
     pub channels: u32,
     pub autostart: bool,
     pub progress: Option<(String, u32)>,
-    pub take: Option<String>,
+    pub take_peak: Option<f32>,
     pub level: Option<(usize, usize)>,
 }
 
@@ -314,7 +318,7 @@ pub struct App {
     output: Choice,
     channel: u32,
     in_channels: u32,
-    volume_pct: f32,
+    volume_pct: u32,
     target_ms: u32,
     monitor: Option<audio::Monitor>,
     test: Option<audio::LoopTest>,
@@ -360,9 +364,7 @@ impl App {
             output,
             channel: saved.as_ref().map_or(0, |s| s.channel),
             in_channels: 2,
-            volume_pct: saved.as_ref().map_or(DEFAULT_VOLUME_PCT, |s| {
-                (s.volume_pct / VOLUME_STEP as f32).round() * VOLUME_STEP as f32
-            }),
+            volume_pct: saved.as_ref().map_or(DEFAULT_VOLUME_PCT, |s| stepped_volume(s.volume_pct)),
             target_ms: saved.as_ref().map_or(DEFAULT_TARGET_MS, |s| s.target_ms),
             tray_notice_seen: saved.as_ref().is_some_and(|s| s.tray_notice_seen),
             window_pos: saved.as_ref().and_then(|s| s.window_pos),
@@ -448,7 +450,7 @@ impl App {
 
     pub fn start_test(&mut self) {
         let result = self.resolve_devices().and_then(|(i, o)| {
-            audio::LoopTest::start(&i, &o, self.volume_pct / 100.0, self.channel, TEST_SECS)
+            audio::LoopTest::start(&i, &o, self.gain(), self.channel, TEST_SECS)
         });
         match result {
             Ok(t) => {
@@ -497,7 +499,7 @@ impl App {
 
     fn start(&mut self) {
         let result = self.resolve_devices().and_then(|(i, o)| {
-            audio::start(&i, &o, self.volume_pct / 100.0, self.target_ms, self.channel)
+            audio::start(&i, &o, self.gain(), self.target_ms, self.channel)
         });
         match result {
             Ok(m) => {
@@ -749,13 +751,13 @@ impl App {
             limit: (self.limit_db > 0.5).then(|| format!("リミッター作動中 -{:.0} dB\nハウリングしている場合は音量を下げてください", self.limit_db)),
             message: self.message.clone(),
             resume: self.resume,
-            volume: self.volume_pct.round() as u32,
+            volume: self.volume_pct,
             target_ms: self.target_ms,
             channel: self.channel,
             channels: self.monitor.as_ref().map_or(self.in_channels, |m| m.in_channels as u32),
             autostart: self.autostart,
             progress,
-            take: self.test.as_ref().filter(|t| t.has_take()).map(|t| format!("録音の最大レベル {:.0} dB", amp_to_db(t.peak))),
+            take_peak: self.test.as_ref().filter(|t| t.has_take()).map(|t| t.peak),
             level,
         }
     }
@@ -802,13 +804,17 @@ impl App {
         }
     }
 
+    fn gain(&self) -> f32 {
+        self.volume_pct as f32 / 100.0
+    }
+
     pub fn set_volume(&mut self, pct: u32) {
-        self.volume_pct = pct as f32;
+        self.volume_pct = stepped_volume(pct);
         if let Some(m) = &self.monitor {
-            m.shared.set_volume(self.volume_pct / 100.0);
+            m.shared.set_volume(self.gain());
         }
         if let Some(t) = &self.test {
-            t.shared.set_volume(self.volume_pct / 100.0);
+            t.shared.set_volume(self.gain());
         }
     }
 
@@ -895,7 +901,7 @@ mod tests {
             input_id: None,
             output_id: Some("{0.0.0}.{id}".to_string()),
             channel: 3,
-            volume_pct: 37.0,
+            volume_pct: 37,
             target_ms: 30,
             tray_notice_seen: true,
             window_pos: Some((-10, 20)),
@@ -908,7 +914,7 @@ mod tests {
         let want = sample();
         assert_eq!((s.input, s.output, s.input_id, s.output_id), (want.input, want.output, want.input_id, want.output_id));
         assert_eq!((s.channel, s.target_ms, s.tray_notice_seen, s.window_pos), (3, 30, true, Some((-10, 20))));
-        assert_eq!(s.volume_pct, 37.0);
+        assert_eq!(s.volume_pct, 37);
     }
 
     #[test]
@@ -931,14 +937,15 @@ mod tests {
     fn hand_edited_files_are_read() {
         let s = Settings::parse("\u{feff}output=a=b \r\nvolume_pct = 50 \r\nwindow_pos= 1, 2\r\n").unwrap();
         assert_eq!(s.output.as_deref(), Some("a=b "));
-        assert_eq!((s.volume_pct, s.window_pos), (50.0, Some((1, 2))));
+        assert_eq!((s.volume_pct, s.window_pos), (50, Some((1, 2))));
         assert_eq!(Settings::parse(r"input=C:\mic\").unwrap().input.as_deref(), Some(r"C:\mic\"));
     }
 
     #[test]
     fn volume_stays_in_range() {
         assert_eq!(Settings::parse("volume_pct=99999").unwrap().volume_pct, MAX_VOLUME_PCT);
-        assert_eq!(Settings::parse("volume_pct=37.9").unwrap().volume_pct, 37.0);
+        assert_eq!(Settings::parse("volume_pct=37.9").unwrap().volume_pct, 37);
+        assert_eq!([0, 37, 38, 199, 200].map(stepped_volume), [0, 35, 40, 200, 200]);
         assert_eq!(Settings::parse("volume_pct=-5").unwrap().volume_pct, DEFAULT_VOLUME_PCT);
         assert_eq!(Settings::parse("volume_pct=inf").unwrap().volume_pct, DEFAULT_VOLUME_PCT);
     }
@@ -982,9 +989,9 @@ mod tests {
         assert_eq!(volume(), None);
 
         save_settings_to(&dir, "volume_pct=20\n").unwrap();
-        assert_eq!(volume(), Some(20.0));
+        assert_eq!(volume(), Some(20));
         save_settings_to(&dir, "volume_pct=30\n").unwrap();
-        assert_eq!(volume(), Some(30.0));
+        assert_eq!(volume(), Some(30));
         assert!(!dir.join(format!("{SETTINGS_FILE}.tmp")).exists());
 
         std::fs::write(dir.join(SETTINGS_FILE), "").unwrap();
