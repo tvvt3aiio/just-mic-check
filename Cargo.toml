@@ -1,6 +1,6 @@
 [package]
 name = "just-mic-check"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight Windows tray app for checking your microphone"
 license = "MIT"
